@@ -103,7 +103,7 @@ void wq_log(NSString *format, ...)
     va_start(args, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"[wqfiles] %@", line);
+    // Keep detailed filesystem diagnostics in the in-app log, not the system log.
     [gLogLock lock];
     [gLog appendFormat:@"%@\n", line];
     // Bounded: a long session (or a loop of handled errors) must not grow

@@ -90,7 +90,7 @@ final class SettingsViewController: UITableViewController, UIDocumentPickerDeleg
             return "AirCard needs access to /private/var/mobile/Library/Passes/Cards to read Wallet card faces and write skins. On iOS 26+, worse_query uses an App Group. On iOS 15–18 and iOS 27.3 beta 2+, hotd0g is used; if no FileProvider carrier is found automatically, choose any folder under On My iPhone."
         }
         if section == 1 {
-            return "Card backups are stored in AirCard's Documents folder and are visible in the system Files app. Restore Original in a card's detail page uses these backups. The access log is shared with the embedded WQ Files access layer; avoid sharing card hashes publicly."
+            return "Card backups are stored in AirCard's Documents folder and are visible in the system Files app. Restore Original in a card's detail page uses these backups. The detailed access log stays in the app. Copy Diagnostics omits the raw log and filesystem identifiers."
         }
         return nil
     }
@@ -272,20 +272,18 @@ final class SettingsViewController: UITableViewController, UIDocumentPickerDeleg
             lines.append("Access Mode: \(status.summary)")
             lines.append("worse_query available: \(status.worseQueryAvailable)")
             lines.append("worse_query supported OS: \(status.worseQuerySupportedOS)")
-            lines.append("App Group: \(status.appGroup ?? "none")")
+            lines.append("App Group configured: \(status.appGroup != nil)")
             lines.append("hotd0g carrier: \(status.carrierDescription)")
-            lines.append("hotd0g status: \(status.hotdogStatus)")
             lines.append("Access Route: \(status.routeDescription)")
         }
         if let summary = backupSummary {
-            lines.append("Card backups: \(summary.unitCount) set(s), \(summary.fileCount) file(s) — \(summary.pathDescription)")
+            lines.append("Card backups: \(summary.unitCount) set(s), \(summary.fileCount) file(s)")
         }
-        lines.append("")
-        lines.append("— Access log (tail) —")
-        let log = engine.accessLog()
-        lines.append(String(log.suffix(6000)))
-        UIPasteboard.general.string = lines.joined(separator: "\n")
+        UIPasteboard.general.setItems(
+            [[UTType.plainText.identifier: lines.joined(separator: "\n")]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)]
+        )
         Haptics.success()
-        presentAlert(title: "Diagnostics Copied", message: "Diagnostics and the access log were copied to the pasteboard.")
+        presentAlert(title: "Diagnostics Copied", message: "A limited diagnostic summary was copied locally. It expires in five minutes; the detailed access log was not copied.")
     }
 }

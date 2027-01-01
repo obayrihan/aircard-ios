@@ -10,6 +10,7 @@ final class LogViewController: UIViewController {
         view.backgroundColor = .systemBackground
 
         textView.isEditable = false
+        textView.isSelectable = false
         textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         textView.textColor = .label
         textView.backgroundColor = .secondarySystemBackground
@@ -26,7 +27,6 @@ final class LogViewController: UIViewController {
         ])
 
         navigationItem.rightBarButtonItems = [
-            UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"), style: .plain, target: self, action: #selector(shareLog)),
             UIBarButtonItem(image: UIImage(systemName: "arrow.clockwise"), style: .plain, target: self, action: #selector(reloadLog)),
         ]
         reloadLog()
@@ -40,7 +40,4 @@ final class LogViewController: UIViewController {
         textView.scrollRangeToVisible(range)
     }
 
-    @objc private func shareLog() {
-        presentShareSheet(items: [textView.text ?? ""])
-    }
 }
