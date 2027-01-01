@@ -1,0 +1,42 @@
+name: AirCard Build Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - security-audit
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Prepare build environment
+        run: |
+          brew install xcodegen
+          xcodegen --version
+          xcodebuild -version
+          git rev-parse HEAD
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Compile unsigned application
+        run: |
+          xcodebuild \
+            -project AirCard.xcodeproj \
+            -scheme AirCard \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
