@@ -16,7 +16,7 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
 
@@ -38,5 +38,38 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath .build/validation CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Inspect compiled application
+        run: |
+          set -euo pipefail
+
+          APP=".build/validation/Build/Products/Release-iphoneos/AirCard.app"
+          BIN="$APP/AirCard"
+
+          test -f "$BIN"
+
+          echo "=== Architecture ==="
+          file "$BIN"
+
+          echo "=== SHA-256 ==="
+          shasum -a 256 "$BIN"
+
+          echo "=== Linked libraries ==="
+          otool -L "$BIN"
+
+          echo "=== Imported symbols ==="
+          nm -u "$BIN"
+
+          echo "=== Mach-O load commands ==="
+          otool -l "$BIN"
+
+          echo "=== Application metadata ==="
+          plutil -p "$APP/Info.plist"
+
+          echo "=== Application contents ==="
+          find "$APP" -type f
+
+          echo "=== Code signing ==="
+          codesign -d --entitlements :- "$APP" 2>&1 || true
