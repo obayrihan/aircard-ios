@@ -404,7 +404,7 @@ final class AirCardEngine {
             throw AirCardError.accessDenied("Could not inspect card folder: \(listErr as String? ?? "access denied")")
         }
         let existingSet = Set(existingEntries)
-        let createdManifest = ensureManifest(for: card, existingEntries: existingSet)
+        try ensureManifest(for: card, existingEntries: existingSet)
 
         let assets: [(String, Data)] = [
             ("cardBackgroundCombined@3x.png", pngData),
@@ -412,7 +412,6 @@ final class AirCardEngine {
             ("cardBackgroundCombined.pdf", pdfData),
         ]
 
-        var wroteAny = false
         for (leaf, data) in assets {
             progress("Writing \(leaf)…")
             let path = "\(card.directory)/\(leaf)"
@@ -425,12 +424,8 @@ final class AirCardEngine {
                 ok = wq_create_file(path, data, &err)
             }
             if !ok {
-                if createdManifest && !wroteAny {
-                    try? FileManager.default.removeItem(at: manifestURL(for: card.hash))
-                }
                 throw AirCardError.io("Could not write \(leaf): \(err as String? ?? "unknown error")")
             }
-            wroteAny = true
         }
 
         _ = try clearCardCaches(for: card, progress: progress)
@@ -464,21 +459,11 @@ final class AirCardEngine {
     /// Whether AirCard has any backup or state record that allows restoring
     /// this card's original artwork.
     func canRestoreOriginal(for card: WalletCard) -> Bool {
+        guard let manifest = loadManifest(for: card.hash) else { return false }
         let info = collectBackups(for: card.hash)
-        if !info.assetBackups.isEmpty { return true }
-        if let manifest = loadManifest(for: card.hash) {
-            // Cards that had no original cardBackgroundCombined* assets (e.g.
-            // transit cards rendered from cache) only need the manifest so we
-            // know to remove the files AirCard created.
-            let anyCreatedToRemove = Self.cardAssetNames.contains { leaf in
-                manifest.originalExisted[leaf] == false
-            }
-            if anyCreatedToRemove {
-                return true
-            }
-            return info.hasAny
+        return Self.cardAssetNames.allSatisfy { leaf in
+            manifest.originalExisted[leaf] == false || !(info.assetBackups[leaf] ?? []).isEmpty
         }
-        return info.hasAny
     }
 
     func backupSummary() -> BackupSummary {
@@ -515,51 +500,33 @@ final class AirCardEngine {
     /// Restores the card's pre-AirCard artwork from the local backup folder
     /// and clears Wallet's rendered caches.
     func restoreOriginal(for card: WalletCard, progress: (String) -> Void) throws -> RestoreResult {
-        let info = collectBackups(for: card.hash)
-        let manifest = loadManifest(for: card.hash)
-        guard manifest != nil || info.hasAny else {
-            throw AirCardError.io("No AirCard backup was found for this card, so there is nothing to restore from.")
+        guard let manifest = loadManifest(for: card.hash) else {
+            throw AirCardError.io("A complete, valid original-state manifest is required. Existing backup files have been left untouched.")
         }
-
-        let earliest = info.earliest
-        var restoredFiles: [String] = []
-        var removedFiles: [String] = []
-        var missingOriginals: [String] = []
-
-        for leaf in Self.cardAssetNames {
-            let target = "\(card.directory)/\(leaf)"
-            let backups = (info.assetBackups[leaf] ?? []).sorted { lhs, rhs in
+        let info = collectBackups(for: card.hash)
+        var originals: [String: Data] = [:]
+        for leaf in Self.cardAssetNames where manifest.originalExisted[leaf] == true {
+            let backups = (info.assetBackups[leaf] ?? []).filter { $0.timestamp != nil }.sorted { lhs, rhs in
                 let lDate = lhs.timestamp ?? .distantFuture
                 let rDate = rhs.timestamp ?? .distantFuture
                 if lDate != rDate { return lDate < rDate }
                 return lhs.unit < rhs.unit
             }
-
-            var originalExisted = false
-            var backupURL: URL?
-
-            if let manifest = manifest, let existed = manifest.originalExisted[leaf] {
-                originalExisted = existed
-                if existed { backupURL = backups.first?.url }
-            } else if let first = backups.first,
-                      let firstDate = first.timestamp,
-                      let earliest = earliest,
-                      abs(firstDate.timeIntervalSince(earliest)) <= 60 {
-                // Older builds had no manifest: backups from the first apply
-                // cluster are the original files.
-                originalExisted = true
-                backupURL = first.url
+            guard let url = backups.first?.url,
+                  let data = try? Data(contentsOf: url), !data.isEmpty else {
+                throw AirCardError.io("Original backup missing or unreadable for \(leaf). No artwork files have been changed.")
             }
-
-            if originalExisted {
-                guard let url = backupURL, let data = try? Data(contentsOf: url) else {
-                    missingOriginals.append(leaf)
-                    continue
-                }
+            originals[leaf] = data
+        }
+        var restoredFiles: [String] = []
+        var removedFiles: [String] = []
+        for leaf in Self.cardAssetNames {
+            let target = "\(card.directory)/\(leaf)"
+            if let data = originals[leaf] {
                 progress("Restoring \(leaf)…")
                 try fastWrite(path: target, data: data)
                 restoredFiles.append(leaf)
-            } else {
+            } else if manifest.originalExisted[leaf] == false {
                 var st = stat()
                 if wq_stat(target, &st) {
                     progress("Removing \(leaf)…")
@@ -569,20 +536,23 @@ final class AirCardEngine {
             }
         }
 
-        if restoredFiles.isEmpty && removedFiles.isEmpty && !missingOriginals.isEmpty {
-            throw AirCardError.io("Original backup files (\(missingOriginals.joined(separator: ", "))) were not found in Files → On My iPhone → AirCard → Backups.")
-        }
-
         progress("Clearing Wallet caches…")
         let cleared = try clearCardCaches(for: card, progress: progress)
         invalidateArtworkCache(for: card)
         return RestoreResult(restoredFiles: restoredFiles, removedFiles: removedFiles, clearedCaches: cleared)
     }
 
-    @discardableResult
-    private func ensureManifest(for card: WalletCard, existingEntries: Set<String>) -> Bool {
+    private func ensureManifest(for card: WalletCard, existingEntries: Set<String>) throws {
         let url = manifestURL(for: card.hash)
-        guard !FileManager.default.fileExists(atPath: url.path) else { return false }
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard loadManifest(for: card.hash) != nil else {
+                throw AirCardError.io("Original-state manifest is invalid. No artwork files have been changed.")
+            }
+            return
+        }
+        guard !collectBackups(for: card.hash).hasAny else {
+            throw AirCardError.io("Existing backups have no valid original-state manifest. No artwork files have been changed.")
+        }
         var existed: [String: Bool] = [:]
         for leaf in Self.cardAssetNames {
             existed[leaf] = existingEntries.contains(leaf)
@@ -592,21 +562,21 @@ final class AirCardEngine {
             createdAt: ISO8601DateFormatter().string(from: Date()),
             originalExisted: existed
         )
-        do {
-            try FileManager.default.createDirectory(at: manifestDirectoryURL, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(manifest)
-            try data.write(to: url, options: .atomic)
-            return true
-        } catch {
-            NSLog("[AirCard] could not write card state manifest: \(error.localizedDescription)")
-            return false
+        try FileManager.default.createDirectory(at: manifestDirectoryURL, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(manifest)
+        try data.write(to: url, options: .atomic)
+        guard loadManifest(for: card.hash) != nil else {
+            throw AirCardError.io("Could not verify original-state manifest. No artwork files have been changed.")
         }
     }
 
     private func loadManifest(for hash: String) -> CardStateManifest? {
         let url = manifestURL(for: hash)
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(CardStateManifest.self, from: data)
+        guard let manifest = try? JSONDecoder().decode(CardStateManifest.self, from: data),
+              manifest.hash == hash,
+              Set(manifest.originalExisted.keys) == Set(Self.cardAssetNames) else { return nil }
+        return manifest
     }
 
     private func parseStamp(_ stamp: String) -> Date? {
