@@ -212,7 +212,7 @@ final class AirCardEngine {
         var hashes: [String] = []
         for name in names where name.hasSuffix(".pkpass") {
             let hash = String(name.dropLast(".pkpass".count))
-            if !hash.isEmpty { hashes.append(hash) }
+            if Self.isValidCardIdentifier(hash) { hashes.append(hash) }
         }
         hashes.sort()
 
@@ -229,6 +229,17 @@ final class AirCardEngine {
             cards.append(WalletCard(hash: hash, directory: dir, name: name, detail: detail))
         }
         return cards
+    }
+
+    private static func isValidCardIdentifier(_ value: String) -> Bool {
+        !value.isEmpty && value != "." && value != ".." &&
+        !value.contains("/") && !value.contains("\\") &&
+        !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    private static func isValidCard(_ card: WalletCard) -> Bool {
+        isValidCardIdentifier(card.hash) &&
+        card.directory == "\(cardsRoot)/\(card.hash).pkpass"
     }
 
     private func readPassJSON(directory: String) -> [String: Any]? {
@@ -296,6 +307,7 @@ final class AirCardEngine {
     }
 
     func artworkImage(for card: WalletCard, forceReload: Bool = false, maxPixelSize: CGFloat = 0) -> UIImage? {
+        guard Self.isValidCard(card) else { return nil }
         let useThumbnail = maxPixelSize > 0
         let cache = useThumbnail ? thumbnailCache : artworkCache
         let key = (useThumbnail ? "\(card.hash)-\(Int(maxPixelSize))" : card.hash) as NSString
@@ -397,6 +409,7 @@ final class AirCardEngine {
     /// Writes the three Wallet artwork assets into `<hash>.pkpass` and removes
     /// the rendered face caches so Wallet rebuilds the card.
     func applySkin(to card: WalletCard, pngData: Data, pdfData: Data, progress: (String) -> Void) throws {
+        guard Self.isValidCard(card) else { throw AirCardError.invalidInput("Invalid Wallet card path") }
         // List the pass directory first so we verify access and record an
         // accurate pre-modification snapshot before writing any manifest.
         var listErr: NSString?
@@ -415,17 +428,7 @@ final class AirCardEngine {
         for (leaf, data) in assets {
             progress("Writing \(leaf)…")
             let path = "\(card.directory)/\(leaf)"
-            var err: NSString?
-            let ok: Bool
-            var existing = stat()
-            if wq_stat(path, &existing) {
-                ok = wq_write(path, data, &err)
-            } else {
-                ok = wq_create_file(path, data, &err)
-            }
-            if !ok {
-                throw AirCardError.io("Could not write \(leaf): \(err as String? ?? "unknown error")")
-            }
+            try writeArtwork(path: path, data: data)
         }
 
         _ = try clearCardCaches(for: card, progress: progress)
@@ -438,17 +441,17 @@ final class AirCardEngine {
         for ext in [".cache", ".pkcache"] {
             let cacheDir = "\(Self.cardsRoot)/\(card.hash)\(ext)"
             var dirStat = stat()
-            guard wq_stat(cacheDir, &dirStat) else { continue }
+            if !wq_stat(cacheDir, &dirStat) {
+                if errno == ENOENT { continue }
+                throw AirCardError.io("Could not inspect Wallet cache directory.")
+            }
+            guard (dirStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                throw AirCardError.io("Refusing to modify a non-directory Wallet cache.")
+            }
             for leaf in Self.cardCacheFiles {
                 let path = "\(cacheDir)/\(leaf)"
-                var fileStat = stat()
-                guard wq_stat(path, &fileStat) else { continue }
                 progress("Clearing \(ext)/\(leaf)…")
-                var err: NSString?
-                if !wq_delete(path, &err) {
-                    throw AirCardError.io("Could not clear Wallet cache \(leaf): \(err as String? ?? "unknown error")")
-                }
-                cleared += 1
+                if try removeArtworkIfPresent(path: path) { cleared += 1 }
             }
         }
         return cleared
@@ -459,7 +462,7 @@ final class AirCardEngine {
     /// Whether AirCard has any backup or state record that allows restoring
     /// this card's original artwork.
     func canRestoreOriginal(for card: WalletCard) -> Bool {
-        guard let manifest = loadManifest(for: card.hash) else { return false }
+        guard Self.isValidCard(card), let manifest = loadManifest(for: card.hash) else { return false }
         let info = collectBackups(for: card.hash)
         return Self.cardAssetNames.allSatisfy { leaf in
             manifest.originalExisted[leaf] == false || !(info.assetBackups[leaf] ?? []).isEmpty
@@ -500,6 +503,7 @@ final class AirCardEngine {
     /// Restores the card's pre-AirCard artwork from the local backup folder
     /// and clears Wallet's rendered caches.
     func restoreOriginal(for card: WalletCard, progress: (String) -> Void) throws -> RestoreResult {
+        guard Self.isValidCard(card) else { throw AirCardError.invalidInput("Invalid Wallet card path") }
         guard let manifest = loadManifest(for: card.hash) else {
             throw AirCardError.io("A complete, valid original-state manifest is required. Existing backup files have been left untouched.")
         }
@@ -513,7 +517,11 @@ final class AirCardEngine {
                 return lhs.unit < rhs.unit
             }
             guard let url = backups.first?.url,
-                  let data = try? Data(contentsOf: url), !data.isEmpty else {
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true, let size = values.fileSize,
+                  size > 0, size <= 16 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url),
+                  data.count == size else {
                 throw AirCardError.io("Original backup missing or unreadable for \(leaf). No artwork files have been changed.")
             }
             originals[leaf] = data
@@ -524,15 +532,11 @@ final class AirCardEngine {
             let target = "\(card.directory)/\(leaf)"
             if let data = originals[leaf] {
                 progress("Restoring \(leaf)…")
-                try fastWrite(path: target, data: data)
+                try writeArtwork(path: target, data: data)
                 restoredFiles.append(leaf)
             } else if manifest.originalExisted[leaf] == false {
-                var st = stat()
-                if wq_stat(target, &st) {
-                    progress("Removing \(leaf)…")
-                    try fastRemove(path: target)
-                    removedFiles.append(leaf)
-                }
+                progress("Removing \(leaf)…")
+                if try removeArtworkIfPresent(path: target) { removedFiles.append(leaf) }
             }
         }
 
@@ -639,84 +643,47 @@ final class AirCardEngine {
         return info
     }
 
-    // MARK: - Low-level helpers
+    // MARK: - Guarded artwork mutation helpers
 
-    /// Fast overwrite without creating another backup (used when restoring
-    /// original files from the backup store).
-    private func fastWrite(path: String, data: Data) throws {
-        let dir = (path as NSString).deletingLastPathComponent
-
-        func openTarget() -> Int32 {
-            path.withCString { pointer in
-                open(pointer, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o644)
+    private func writeArtwork(path: String, data: Data) throws {
+        guard !data.isEmpty, data.count <= 16 * 1024 * 1024 else {
+            throw AirCardError.invalidInput("Artwork is empty or exceeds the supported size.")
+        }
+        var existing = stat()
+        var err: NSString?
+        let ok: Bool
+        if wq_stat(path, &existing) {
+            guard (existing.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+                throw AirCardError.io("Refusing to overwrite a non-regular artwork file.")
             }
-        }
-
-        var fd = openTarget()
-        if fd < 0 && (errno == EPERM || errno == EACCES) {
-            _ = wq_grant(dir)
-            fd = openTarget()
-        }
-        if fd < 0 && (errno == EPERM || errno == EACCES) {
-            _ = wq_grant(path)
-            fd = openTarget()
-        }
-        guard fd >= 0 else {
-            let reason = String(cString: strerror(errno))
-            throw AirCardError.io("Could not write \((path as NSString).lastPathComponent): \(reason)")
-        }
-
-        var closeError: Int32 = 0
-        do {
-            try data.withUnsafeBytes { raw in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                var written = 0
-                while written < data.count {
-                    let n = write(fd, base.advanced(by: written), data.count - written)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        throw AirCardError.io("Write failed: \(String(cString: strerror(errno)))")
-                    }
-                    if n == 0 {
-                        throw AirCardError.io("Write failed: short write")
-                    }
-                    written += n
-                }
+            ok = wq_write(path, data, &err)
+        } else {
+            guard errno == ENOENT else {
+                throw AirCardError.io("Could not determine whether the artwork file exists.")
             }
-            if ftruncate(fd, off_t(data.count)) != 0 {
-                throw AirCardError.io("Truncate failed: \(String(cString: strerror(errno)))")
-            }
-            if fsync(fd) != 0 {
-                throw AirCardError.io("Sync failed: \(String(cString: strerror(errno)))")
-            }
-        } catch {
-            close(fd)
-            throw error
+            ok = wq_create_file(path, data, &err)
         }
-        if close(fd) != 0 {
-            closeError = errno
-            throw AirCardError.io("Close failed: \(String(cString: strerror(closeError)))")
+        guard ok else {
+            throw AirCardError.io("Artwork write failed: \(err as String? ?? "unknown error")")
+        }
+        guard let actual = wq_read(path, numericCast(data.count + 1), nil), actual == data else {
+            throw AirCardError.io("Artwork could not be verified after writing. Recovery data was retained.")
         }
     }
 
-    private func fastRemove(path: String) throws {
-        let dir = (path as NSString).deletingLastPathComponent
-
-        func unlinkTarget() -> Int32 {
-            path.withCString { unlink($0) }
+    private func removeArtworkIfPresent(path: String) throws -> Bool {
+        var existing = stat()
+        guard wq_stat(path, &existing) else {
+            if errno == ENOENT { return false }
+            throw AirCardError.io("Could not determine whether the artwork or cache file exists.")
         }
-
-        var rc = unlinkTarget()
-        if rc != 0 && (errno == EPERM || errno == EACCES) {
-            _ = wq_grant(dir)
-            rc = unlinkTarget()
+        guard (existing.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw AirCardError.io("Refusing to delete a non-regular artwork or cache file.")
         }
-        if rc != 0 && (errno == EPERM || errno == EACCES) {
-            _ = wq_grant(path)
-            rc = unlinkTarget()
+        var err: NSString?
+        guard wq_delete_expecting(path, wq_identity_for_stat(&existing), &err) else {
+            throw AirCardError.io("Artwork or cache removal failed: \(err as String? ?? "unknown error")")
         }
-        if rc != 0 && errno != ENOENT {
-            throw AirCardError.io("Could not remove \((path as NSString).lastPathComponent): \(String(cString: strerror(errno)))")
-        }
+        return true
     }
 }
